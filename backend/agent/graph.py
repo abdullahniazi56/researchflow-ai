@@ -112,6 +112,8 @@ def normalize_evidence(result, tool_name: str) -> list[dict]:
 
 
 def planner_node(state: ResearchState):
+    """Make follow-ups standalone and split complex questions into sub-questions.
+    Short first questions skip the LLM entirely."""
     question = state["question"]
     history = state.get("history") or []
 
@@ -256,6 +258,7 @@ def fan_in_node(state: ResearchState):
 
 
 def agent_decision(state: ResearchState):
+    """Research again if this round found nothing, otherwise select evidence."""
     current_round = state["research_round"] - 1
     current = [r for r in state["results"] if r.get("research_round") == current_round]
 

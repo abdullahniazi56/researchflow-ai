@@ -1,254 +1,211 @@
 # ResearchFlow AI
 
-A research agent that answers questions from **your PDFs and the web**, and backs every claim with a citation that is **checked** before you see it.
+[![CI](https://github.com/abdullahniazi56/researchflow-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/abdullahniazi56/researchflow-ai/actions/workflows/ci.yml)
 
-Ask a question, follow up in the same conversation, and watch the agent plan, search and write in real time. Each answer shows which PDF page or web page supports each claim, plus how many of those citations passed an automatic support check.
+A research agent that answers questions from your PDFs (and the web when the PDFs aren't enough), cites the exact page for every claim, and checks those citations before showing the answer.
 
-> **Stack:** LangGraph · LangChain · MCP (FastMCP) · Qdrant · cross-encoder reranking · Tavily · FastAPI (SSE streaming) · PostgreSQL · React + Vite · Docker · GitHub Actions
+<!-- Demo video: replace VIDEO_ID below once the YouTube video is up
+[![Watch the demo](https://img.youtube.com/vi/VIDEO_ID/maxresdefault.jpg)](https://www.youtube.com/watch?v=VIDEO_ID)
+-->
 
-<!-- Add a screenshot or GIF of the app here: docs/demo.gif -->
+Built with LangGraph, MCP, Qdrant, a cross-encoder reranker, FastAPI and React.
 
----
+## Why I built it
 
-## Features
+Most RAG demos stop at "retrieve some chunks and ask the LLM". I wanted to work through the parts that matter once you try to rely on the answers: deciding when the documents are good enough and when to search the web, handling follow-up questions, catching citations the model made up, and measuring retrieval quality instead of guessing.
 
-- **Agentic research with LangGraph:** a planner rewrites follow-up questions and splits complex ones, research workers run **in parallel** (fan-out with `Send`), and the agent **retries with web search** when the first round finds nothing useful.
-- **Hybrid evidence:** PDFs are searched first (Qdrant vector search + cross-encoder reranking). The web (Tavily) is used only when the PDFs aren't relevant enough or the question is about recent events.
-- **Tools over MCP:** document search and web search are exposed by an **MCP server** (FastMCP, stdio). The API keeps **one long-lived MCP session**, so models load once instead of on every tool call.
-- **Citation verification (no extra LLM call):** citations to evidence that doesn't exist are removed, and every cited claim is scored against its source with the reranker. The UI shows e.g. *"7/8 citations verified"*.
-- **Conversation memory:** follow-up questions in a session use the recent history (stored in PostgreSQL); the planner turns "When was *it* founded?" into a standalone search.
-- **Scoped search:** tick PDFs in the sidebar to search only those documents (Qdrant metadata filter).
-- **Live progress:** `POST /research/stream` streams the agent's steps (Server-Sent Events); the UI shows *Planning → Searching → Writing → Checking citations*.
-- **Cost-aware LLM use:** 1 LLM call for a simple question, 2 for complex or follow-up ones, automatic Gemini → Mistral fallback, and an on-disk response cache.
-- **Document management:** PDF upload with validation (type, size, magic bytes, duplicate detection by SHA-256), listing and deletion.
-- **Production basics:** Docker images, `docker compose` for the full stack, optional API-key auth, CI with tests, lint and build.
+## Highlights
 
----
+- LangGraph agent with a planner, parallel research workers and a retry round with web search
+- PDF search with vector retrieval plus cross-encoder reranking (Hit@3 93.8%, MRR 0.91 on the eval set)
+- Search tools served over MCP from one long-lived server process
+- Citation check that removes invented sources and scores each cited claim, with no extra LLM call
+- Live progress over Server-Sent Events, conversation memory in PostgreSQL
+- 1 LLM call for a simple question, 2 for follow-ups or complex ones, with Gemini → Mistral fallback
+- 48 tests, CI on every push, Docker setup for local and production
 
-## Architecture
+## How it works
 
 ```mermaid
 flowchart LR
-    UI["React + Vite<br/>chat, uploads, live progress"]
+    UI["React + Vite"]
     API["FastAPI<br/>REST + SSE"]
     AGENT["LangGraph agent"]
-    MCP["MCP server (FastMCP)<br/>document_search · web_search_tool"]
+    MCP["MCP server<br/>document_search, web_search_tool"]
     QD[("Qdrant<br/>PDF chunks")]
-    RR["Cross-encoder<br/>reranker"]
-    TV["Tavily<br/>web search"]
-    LLM["LLM<br/>Gemini → Mistral fallback"]
-    PG[("PostgreSQL<br/>sessions, messages,<br/>sources, documents")]
+    RR["Cross-encoder reranker"]
+    TV["Tavily web search"]
+    LLM["Gemini / Mistral"]
+    PG[("PostgreSQL")]
 
     UI -- "HTTP / SSE" --> API
     API --> AGENT
     API --> PG
-    API -- "upload → chunk → embed" --> QD
-    AGENT -- "plan / answer" --> LLM
-    AGENT -- "MCP (stdio, persistent session)" --> MCP
+    API -- "upload, chunk, embed" --> QD
+    AGENT --> LLM
+    AGENT -- "MCP over stdio" --> MCP
     MCP --> QD
     MCP --> RR
     MCP --> TV
     AGENT -- "verify citations" --> RR
 ```
 
-### The agent graph
+The agent graph:
 
 ```mermaid
 flowchart TD
-    S([START]) --> P[planner<br/><i>rewrite follow-up, split if complex</i>]
-    P -- "Send × N (parallel)" --> W[research_worker<br/><i>PDF search, web if needed</i>]
+    S([start]) --> P[planner]
+    P -- "one worker per sub-question" --> W[research_worker]
     W --> F[fan_in]
-    F --> D{decision}
-    D -- "no evidence, retry once" --> P
-    D -- "evidence found" --> SEL[selection<br/><i>merge, de-duplicate, assign E1..En</i>]
-    SEL --> A[answer<br/><i>grounded answer with E-citations</i>]
-    A --> V[verify<br/><i>drop invented IDs, score claims, format sources</i>]
-    V --> E([END])
+    F --> D{evidence found?}
+    D -- "no, retry with web" --> P
+    D -- yes --> SEL[selection]
+    SEL --> A[answer]
+    A --> V[verify]
+    V --> E([end])
 ```
 
-### What happens when you ask a question
+What happens to a question:
 
-1. **Session:** the API creates a session (or continues one) and loads the last few messages.
-2. **Planner:** skipped for simple first questions (rule-based). Otherwise the LLM returns a structured `ResearchPlan` (Pydantic): a standalone question plus 1–2 sub-questions.
-3. **Research workers (parallel):** each sub-question searches the PDFs over MCP: top 10 by vector similarity, reranked by a cross-encoder, best 3 kept. If the best score is low, or the question mentions recent events, the worker also searches the web.
-4. **Decision:** if no evidence was found at all, one more round runs with web search.
-5. **Answer:** evidence is numbered `E1…En` and the LLM writes an answer that cites those IDs.
-6. **Verify:** unknown IDs are removed; each cited sentence is scored against its evidence by the cross-encoder; IDs become readable citations (`[Source: nike.pdf, Page: 4]` or web links).
-7. **Save + stream:** progress events are streamed to the UI; the answer and its sources are saved to PostgreSQL.
-
----
+1. The API opens or continues a session and loads the last 6 messages.
+2. The planner rewrites follow-ups into a standalone question ("When was it founded?" becomes "When was Nike founded?") and splits complex questions into sub-questions. Short first questions skip this step and the LLM call that comes with it.
+3. Each sub-question gets its own worker, and the workers run in parallel. A worker pulls 20 candidate chunks from Qdrant, reranks them with `ms-marco-MiniLM-L-6-v2` and keeps the best 3. If the best score is low, or the question is about recent events, it also searches the web.
+4. If a round finds nothing at all, the agent runs one more round with web search.
+5. The evidence is numbered `E1…En` and the LLM writes an answer that cites those IDs.
+6. The verify step removes IDs that don't exist, scores every cited sentence against its evidence, and turns the IDs into page references or links.
+7. Progress events stream to the browser while this runs, and the answer and its sources are saved.
 
 ## Design decisions
 
 | Decision | Why | Trade-off |
 |---|---|---|
-| **Rule-based tool routing** (default) instead of asking the LLM which tool to use | Saves 1 LLM call per sub-question. The reranker score is a better signal for "are the PDFs good enough?" than an LLM guess (confidence-based / corrective RAG). | Less flexible for unusual questions. `ROUTING_MODE=llm` switches back to LLM tool calling. |
-| **Persistent MCP session** | Spawning a new MCP server per tool call reloaded the embedding model and reranker every time, which made research take minutes. One session makes tool calls fast and supports concurrent calls. | The API must manage the server's lifecycle (started in the background on startup, restarted if it dies). |
-| **Citation check with the cross-encoder** | Catches invented citations and claims their source doesn't support, without paying for a second LLM call. | Relevance ≠ entailment: a claim can be on-topic but still wrong. An LLM judge or NLI model would be stricter (see Roadmap). |
-| **Structured planner output** (Pydantic) | No fragile text parsing; the planner also rewrites follow-ups into standalone questions. | Needs a model that supports tool calling / JSON schema. |
-| **Rerank 10 → keep 3** | Vector search is fast but rough; the cross-encoder reads question and chunk together and ranks much better. | Extra CPU time per query (small model, ~22M parameters). |
-| **LLM fallback + cache** | A free-tier quota running out shouldn't break the app; repeated prompts cost nothing. | Cached answers can be stale for "latest" questions (`LLM_CACHE=off`). |
-| **SSE progress instead of WebSockets** | One-way server → client updates over plain HTTP; simple to proxy and deploy. | Token-by-token answer streaming is not implemented yet. |
-
----
+| Rules, not the LLM, decide when to search the web | The reranker score already says whether the PDFs answer the question, and it saves an LLM call per sub-question. | Less flexible on unusual questions. `ROUTING_MODE=llm` switches to LLM tool calling. |
+| One persistent MCP session | Starting the MCP server per tool call reloaded both models every time and made a single question take minutes. | The API has to manage the server process: it starts in the background and restarts if it dies. |
+| Citation check with the reranker | Catches invented citations and weakly supported claims without a second LLM call. | Relevance is not entailment. A claim can be on topic and still wrong. |
+| Structured planner output (Pydantic) | No parsing of free text, and a rule-based fallback if the call fails. | Needs a model with tool calling or JSON schema support. |
+| Retrieve 20, rerank, keep 3 | Vector search is fast but rough. The cross-encoder reads the question and chunk together and ranks much better. | Some CPU time per query. The model is small (about 22M parameters). |
+| SSE instead of WebSockets | Updates only go one way, and SSE is plain HTTP, easy to proxy. | The answer text itself is not streamed token by token yet. |
 
 ## Evaluation
 
-`eval/dataset.jsonl` has 16 questions about the sample PDFs in `data/` (Nike, Puma, Loro Piana Wikipedia articles), each with the page that answers it and the facts the answer must contain.
+`eval/dataset.jsonl` has 16 questions about the sample PDFs in `data/` (Wikipedia articles on Nike, Puma and Loro Piana). Each question lists the page that answers it and the facts a correct answer must contain.
 
 ```bash
 python -m eval.run_eval --ingest     # index data/*.pdf once
-python -m eval.run_eval              # retrieval metrics (no LLM calls)
-python -m eval.run_eval --answers    # + answer accuracy and citation support (1 LLM call per question)
+python -m eval.run_eval              # retrieval metrics, no LLM calls
+python -m eval.run_eval --answers    # adds answer accuracy and citation support
 ```
 
-It measures:
-
-- **Retrieval:** Hit@1, Hit@3 and MRR (is the right page among the top results?)
-- **Answers:** accuracy (expected facts present), citation support rate, invented citations removed, median latency
-
-The report is written to `eval/results/report.md`.
-
-### Results (retrieval, 16 questions, top-3)
+Retrieval results (top 3):
 
 | Metric | First run | After fixes |
 |---|---|---|
-| Hit@1 | 81.3% | **87.5%** |
-| Hit@3 | 87.5% | **93.8%** |
-| MRR | 0.83 | **0.91** |
+| Hit@1 | 81.3% | 87.5% |
+| Hit@3 | 87.5% | 93.8% |
+| MRR | 0.83 | 0.91 |
 
-What the evaluation found and what changed:
+What the evaluation turned up:
 
-- **Duplicate chunks.** The report showed the same page three times in the top 3 (`p.3, p.3, p.3`). An old ingestion script had left a complete second copy of the corpus in Qdrant (178 chunks without a `document_id`). Retrieval now de-duplicates candidates before reranking, and `scripts/clean_index.py` removes such legacy chunks.
-- **A labeling error.** One "miss" was correct: the answer also appears on a page the eval set didn't list. The dataset was fixed, which is a reminder that eval sets need review too.
-- **Known failure: infobox numbers.** *"What was Nike's revenue in 2025?"* is answered in the Wikipedia infobox, a list of fields with no sentences. Semantic search ranks prose about revenue in other years higher. Hybrid search (dense + BM25 keyword) is the planned fix.
+- **Duplicate chunks.** The same page came back three times in the top 3. An old ingestion script had left a second copy of the corpus in Qdrant (178 chunks with no `document_id`). Retrieval now de-duplicates candidates before reranking, and `scripts/clean_index.py` removes the leftovers.
+- **A wrong label.** One "miss" was actually right: the answer also appears on a page the dataset didn't list. I fixed the dataset.
+- **Still failing: infobox numbers.** "What was Nike's revenue in 2025?" is answered in the Wikipedia infobox, which has fields but no sentences, so semantic search prefers prose about other years. Hybrid search (dense + BM25) is the planned fix.
 
-Answer-level metrics (`--answers`) depend on LLM quota; run them with `--delay 5` on free tiers.
+The answer-level metrics need LLM quota. On free tiers, add `--delay 5`.
 
----
+## Running it
 
-## Quick start
-
-### Option A: Docker (whole stack)
+### With Docker
 
 ```bash
-cp .env.example .env        # add GOOGLE_API_KEY or MISTRAL_API_KEY, TAVILY_API_KEY, POSTGRES_PASSWORD
+cp .env.example .env        # add an LLM key, TAVILY_API_KEY and POSTGRES_PASSWORD
 docker compose up --build
 ```
 
-Open http://localhost:5173. API docs are at http://localhost:8000/docs, and the Qdrant dashboard at http://localhost:6333/dashboard.
+Then open http://localhost:5173. API docs are at http://localhost:8000/docs.
 
-> If you already run Qdrant or Postgres locally on the same ports, stop them first.
+### Without Docker
 
-### Option B: local development
-
-Requirements: Python 3.12+, Node 22+, PostgreSQL, Qdrant (`docker run -p 6333:6333 qdrant/qdrant`).
+Needs Python 3.12+, Node 22+, PostgreSQL and Qdrant (`docker run -p 6333:6333 qdrant/qdrant`).
 
 ```bash
-# Backend
 python -m venv .venv
-.venv\Scripts\activate          # Windows  (macOS/Linux: source .venv/bin/activate)
+.venv\Scripts\activate              # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env            # fill in your keys
+cp .env.example .env
 uvicorn backend.main:app --reload
 
-# Frontend (second terminal)
+# second terminal
 cd frontend
 npm install
 npm run dev
 ```
 
-Database tables are created automatically on startup (`backend/schema.sql`).
+Tables are created on startup from `backend/schema.sql`.
 
-### Option C: production (single server)
+### Production
 
-`docker-compose.prod.yml` runs the full stack behind **Caddy** with automatic HTTPS, with only ports 80/443 public. Step-by-step guide for a free Oracle Cloud VM: **[DEPLOY.md](DEPLOY.md)**.
-
----
+`docker-compose.prod.yml` runs everything behind Caddy, which handles HTTPS. Only ports 80 and 443 are public. [DEPLOY.md](DEPLOY.md) walks through setting it up on a single Ubuntu VM.
 
 ## Configuration
 
-All settings live in `.env` (see `.env.example`). The most useful ones:
+Everything is set in `.env` (see `.env.example`). The ones you are most likely to change:
 
-| Variable | Default | What it does |
+| Variable | Default | Meaning |
 |---|---|---|
-| `LLM_PROVIDER` | `gemini` | Main model (`gemini` or `mistral`); the other is the fallback |
-| `ROUTING_MODE` | `rules` | `rules` (cheap) or `llm` (LLM tool calling) |
+| `LLM_PROVIDER` | `gemini` | Main model, `gemini` or `mistral`. The other one is the fallback. |
+| `ROUTING_MODE` | `rules` | `rules` or `llm` (LLM picks the tools) |
 | `PLANNER_MODE` | `auto` | When to split questions: `auto`, `always`, `never` |
-| `DOC_RELEVANCE_THRESHOLD` | `0` | Below this reranker score, PDFs are "weak" and web search runs |
-| `CITATION_SUPPORT_THRESHOLD` | `0` | Reranker score a cited claim needs to count as supported |
+| `DOC_RELEVANCE_THRESHOLD` | `0` | Below this reranker score the PDFs count as weak and the web is searched |
+| `CITATION_SUPPORT_THRESHOLD` | `0` | Score a cited claim needs to count as supported |
 | `LLM_CACHE` | `on` | Cache identical LLM requests on disk |
-| `API_KEY` | *(empty)* | If set, every request needs `X-API-Key` |
-| `CORS_ORIGINS` | `http://localhost:5173,…` | Allowed frontend origins |
-
----
+| `API_KEY` | empty | If set, every request needs an `X-API-Key` header |
 
 ## API
 
-| Method | Path | Description |
+| Method | Path | |
 |---|---|---|
-| `POST` | `/research` | Run research and return the answer (`question`, optional `session_id`, `document_ids`) |
-| `POST` | `/research/stream` | Same, streamed as Server-Sent Events: `session` → `step`… → `result` |
-| `GET` | `/sessions` | List research sessions |
+| `POST` | `/research` | Ask a question (`question`, optional `session_id`, `document_ids`) |
+| `POST` | `/research/stream` | Same, streamed as SSE events: `session`, `step`, `result` |
+| `GET` | `/sessions` | List sessions |
 | `GET` | `/sessions/{id}/messages` | Messages of a session with their sources |
-| `PATCH` / `DELETE` | `/sessions/{id}` | Rename / delete a session |
+| `PATCH` / `DELETE` | `/sessions/{id}` | Rename or delete a session |
 | `POST` | `/documents/upload` | Upload and index a PDF (max 20 MB) |
 | `GET` | `/documents` | List uploaded PDFs |
 | `DELETE` | `/documents/{id}` | Delete a PDF and its chunks |
 | `GET` | `/health` | Health check |
 
-Interactive docs: `/docs`.
-
----
+Uploads are checked for type, size and PDF magic bytes, and duplicates are rejected by SHA-256.
 
 ## Project structure
 
 ```
 backend/
-  main.py              FastAPI app: REST + SSE endpoints, uploads, auth, CORS
-  prompts.py           planner and answer prompts
-  llm.py               model setup: fallback, cache, timeouts, structured output
-  db.py, schema.sql    PostgreSQL access and schema
-  agent/
-    graph.py           LangGraph agent (planner, parallel workers, verify)
-    routing.py         rule-based planning and tool routing
-    service.py         runs the graph, streams progress, saves answers
-  rag/
-    pipeline.py        retrieval + reranking, web search, answer, citation check
-    ingestion.py       PDF -> chunks -> Qdrant
-    vectorstore.py     embedding model + Qdrant client
-  mcp/
-    server.py          MCP tools (document_search, web_search_tool)
-    client.py          persistent MCP client session
-frontend/src/
-  App.jsx              state and data flow
-  api.js               REST + streaming client
-  components/          Sidebar, Composer, Message, ProgressSteps, Markdown, SourceList, Icons
-  scene/               3D research core (Three.js shaders) and 2D fallback
-eval/                  dataset, metrics and evaluation runner
-scripts/               maintenance (clean_index.py)
-tests/                 pytest suite (models, Qdrant, web and LLM replaced by fakes)
-deploy/Caddyfile       HTTPS reverse proxy for production
-docker-compose*.yml    local stack and production stack
+  main.py            FastAPI app: endpoints, uploads, auth, CORS
+  agent/             LangGraph graph, routing rules, run + stream service
+  rag/               retrieval and reranking, ingestion, answer, citation check
+  mcp/               MCP server (tools) and the persistent client
+  llm.py             models, fallback, cache, timeouts
+  db.py, schema.sql  PostgreSQL
+frontend/src/        React app, components, Three.js background
+eval/                dataset, metrics, runner, latest report
+tests/               pytest suite
+scripts/             index maintenance
+deploy/Caddyfile     reverse proxy for production
 ```
 
-## Testing
+## Tests
 
 ```bash
 pip install -r requirements-test.txt
 pytest
 ```
 
-The suite covers the API (uploads, sessions, streaming, auth), the agent graph end-to-end with fake tools, routing rules, citation verification, the MCP client (one server process for concurrent calls) and the evaluation metrics. CI runs the tests, ESLint and a production build on every push.
+The models, Qdrant, web search and the LLM are replaced by fakes, so the suite runs in a few seconds without API keys. It covers the API (uploads, sessions, streaming, auth), the full agent graph, the routing rules, citation verification, the MCP client and the eval metrics. CI also runs ESLint and a production build of the frontend.
 
----
+## Limitations and next steps
 
-## Limitations and roadmap
-
-- **Stronger claim checking:** replace the relevance check with an NLI model or LLM-as-judge for real entailment.
-- **Token streaming** of the answer text (only progress steps are streamed today).
-- **Multi-user:** accounts and per-user documents; today it is single-tenant with an optional shared API key.
-- **Background jobs:** move research into a task queue so long requests survive restarts.
-- **Tracing:** LangSmith can be enabled with its environment variables (`LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`).
-- **Hybrid retrieval** (dense + BM25) for tables and infoboxes, where exact numbers and keywords matter.
-- `langchain-community` (PDF loader, cache) is being sunset upstream; migrate to standalone packages.
+- Hybrid retrieval (dense + BM25) for tables and infoboxes
+- A real entailment check (NLI model or LLM judge) instead of relevance scoring
+- Token-by-token streaming of the answer
+- User accounts and per-user documents (today it is single-tenant with an optional API key)
+- Research jobs in a task queue, so long runs survive a restart

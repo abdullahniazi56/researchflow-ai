@@ -123,6 +123,7 @@ def retrieve_evidence(
     k: int = 3,
     document_ids: list[str] | None = None,
 ) -> list[dict]:
+    """Vector search for candidates, rerank them with the cross-encoder, keep the top k."""
     documents = vector_store.similarity_search_with_score(
         question,
         k=RETRIEVAL_CANDIDATES,

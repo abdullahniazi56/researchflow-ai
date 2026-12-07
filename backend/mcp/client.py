@@ -1,3 +1,4 @@
+"""Client for the MCP tool server, exposed to the agent as LangChain tools."""
 
 import asyncio
 import json

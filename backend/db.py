@@ -1,3 +1,4 @@
+"""Postgres access: sessions, messages, sources and uploaded documents."""
 
 import os
 from pathlib import Path

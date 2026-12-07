@@ -1,4 +1,4 @@
-"""Rules that replaced LLM calls for planning and tool selection."""
+"""Tests for the planner and web-search routing rules."""
 
 from backend.agent.routing import needs_planning, needs_web_search
 
@@ -6,8 +6,6 @@ from backend.agent.routing import needs_planning, needs_web_search
 def doc(score):
     return {"content": "text", "rerank_score": score, "type": "document"}
 
-
-# ---------- planner ----------
 
 def test_short_question_skips_planner():
     assert needs_planning("What is RAG?") is False
@@ -28,8 +26,6 @@ def test_long_question_uses_planner():
 def test_multiple_questions_use_planner():
     assert needs_planning("What is Nike? Who founded it?") is True
 
-
-# ---------- web search ----------
 
 def test_relevant_pdf_evidence_skips_web():
     assert needs_web_search("What is Nike's mission?", [doc(4.2)]) is False

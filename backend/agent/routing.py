@@ -59,6 +59,8 @@ def needs_web_search(
     document_evidence: list[dict],
     research_round: int = 0,
 ) -> bool:
+    """True when the PDFs are not enough: a retry round, a question about
+    recent events, no evidence, or a low best rerank score."""
     if research_round > 0:
         return True
 

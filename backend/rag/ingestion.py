@@ -18,7 +18,7 @@ def ingest_pdf(
     original_filename: str,
     document_id: str,
 ) -> dict:
-
+    """Split a PDF into chunks and index them in Qdrant, tagged with its document_id."""
     loader = PyPDFLoader(str(file_path))
     pages = loader.load()
 

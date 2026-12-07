@@ -128,6 +128,7 @@ async def stream_research(
     history: list[dict] | None = None,
     document_ids: list[str] | None = None,
 ):
+    """Run the agent and yield a step event per finished node, then the result."""
     started = time.perf_counter()
     final_state: dict = {}
 
