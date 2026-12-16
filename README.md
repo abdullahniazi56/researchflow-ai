@@ -4,9 +4,13 @@
 
 A research agent that answers questions from your PDFs (and the web when the PDFs aren't enough), cites the exact page for every claim, and checks those citations before showing the answer.
 
-<!-- Demo video: replace VIDEO_ID below once the YouTube video is up
-[![Watch the demo](https://img.youtube.com/vi/VIDEO_ID/maxresdefault.jpg)](https://www.youtube.com/watch?v=VIDEO_ID)
--->
+ Demo video: 
+
+https://github.com/user-attachments/assets/db584e00-41b0-462e-bba9-d6d88d3e268d
+
+
+
+
 
 Built with LangGraph, MCP, Qdrant, a cross-encoder reranker, FastAPI and React.
 
